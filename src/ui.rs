@@ -1,5 +1,6 @@
 //! Native control composition; process sampling and metric semantics stay in the model.
 use super::*;
+use appcore::viewkit::platform::Key;
 
 pub(super) struct MonitorToolbar {
     category: Rc<SegmentedControl>,
@@ -238,6 +239,48 @@ impl ProcessScroll {
         })
     }
 }
+impl ProcessScroll {
+    fn navigate(&self, bounds: Rect, key: Key, context: &mut EventContext<'_>) -> bool {
+        let processes = &self.filtered;
+        let row_height = ProcessList::row_height(context.theme());
+        let scroll = &self.view.scroll;
+        let current = {
+            let rows = self.view.row_interactions.borrow();
+            let Some(index) = processes.iter().position(|process| {
+                rows.get(&process.pid).is_some_and(ButtonInteractionState::is_focused)
+            }) else { return false; };
+            index
+        };
+        let last = processes.len() - 1;
+        let page = (bounds.size.height / row_height).floor().max(1.0) as usize;
+        let target = match key {
+            Key::ArrowUp => current.saturating_sub(1),
+            Key::ArrowDown => current.saturating_add(1).min(last),
+            Key::PageUp => current.saturating_sub(page),
+            Key::PageDown => current.saturating_add(page).min(last),
+            Key::Home => 0,
+            Key::End => last,
+            _ => return false,
+        };
+        let row_top = target as f32 * row_height;
+        let current_offset = scroll.offset_y();
+        let next_offset = current_offset.min(row_top)
+            .max(row_top + row_height - bounds.size.height)
+            .clamp(0.0, (processes.len() as f32 * row_height - bounds.size.height).max(0.0));
+        let pid = processes[target].pid;
+        let identity = self.view.row_interactions.borrow_mut().entry(pid).or_default().identity();
+        self.view.selected_pid.set(Some(pid));
+        scroll.set_offset(0.0, next_offset);
+        let target_bounds = Rect::new(bounds.origin.x, bounds.origin.y + row_top - next_offset,
+                                      bounds.size.width, row_height);
+        self.scroll(bounds.size.height).handle_event(
+            bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(target_bounds) }, context,
+        );
+        context.request_keyboard_focus_after_layout(identity);
+        true
+    }
+}
+
 impl View for ProcessScroll {
     fn measure(&self, c: Constraints, context: &mut MeasureContext<'_>) -> Size {
         self.scroll(c.maximum.height).measure(c, context)
@@ -251,8 +294,12 @@ impl View for ProcessScroll {
         event: &ViewEvent,
         context: &mut EventContext<'_>,
     ) -> EventResult {
-        self.scroll(bounds.size.height)
-            .handle_event(bounds, event, context)
+        if let ViewEvent::KeyPressed { key, modifiers } = event
+            && modifiers.bits() == 0 && self.navigate(bounds, *key, context)
+        {
+            return EventResult::Consumed;
+        }
+        self.scroll(bounds.size.height).handle_event(bounds, event, context)
     }
 }
 struct ProcessList {
@@ -479,6 +526,30 @@ mod tests {
             );
             assert!(list.commands().iter().any(|command| matches!(command,
                 DrawCommand::DrawText { command } if command.text == "worker-100" && command.color == theme.list.selected_foreground)));
+        }
+    }
+
+    #[test]
+    fn focused_process_list_navigates_across_virtual_pages() {
+        use appcore::viewkit::platform::KeyModifiers;
+        for theme in [Theme::MATERIAL_LIGHT, Theme::MATERIAL_DARK] {
+            let view = view();
+            let table = ProcessScroll { filtered: Rc::new(view.filtered()), view: view.clone() };
+            let bounds = Rect::new(0.0, 50.0, 810.0, 120.0);
+            let mut text = TextMeasurer::new();
+            let mut context = EventContext::new(&theme, &theme.typography, &mut text);
+            let key = |key| ViewEvent::KeyPressed { key, modifiers: KeyModifiers::default() };
+            table.handle_event(bounds, &key(Key::ArrowDown), &mut context);
+            assert_eq!(view.selected_pid.get(), None);
+            view.scroll.reset();
+            let first = Rect::new(0.0, 50.0, 810.0, ProcessList::row_height(&theme));
+            table.handle_event(bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(first) }, &mut context);
+            for (key_code, pid) in [(Key::End, 1), (Key::Home, 100), (Key::ArrowDown, 99), (Key::ArrowUp, 100)] {
+                assert_eq!(table.handle_event(bounds, &key(key_code), &mut context), EventResult::Consumed);
+                assert_eq!(view.selected_pid.get(), Some(pid));
+                assert!(view.row_interactions.borrow()[&pid].is_focused());
+                assert_eq!(view.scroll.offset_y() > 0.0, key_code == Key::End);
+            }
         }
     }
 
