@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use appcore::localization::Language;
 use appcore::prelude::*;
 use appcore::viewkit::draw_command::ImageSampling;
 use appcore::viewkit::event::{EventContext, EventResult, ViewEvent};
@@ -33,20 +34,22 @@ impl App for SystemMonitorApp {
     fn new() -> Self {
         let category = State::new(0);
         let search = State::new(String::new());
+        let language = Language::current();
         let toolbar = Rc::new(ui::MonitorToolbar::new(
             category.binding(),
             search.binding(),
+            language,
         ));
         Self {
             category,
             search,
-            model: Rc::new(MonitorModel::new()),
+            model: Rc::new(MonitorModel::new(language)),
             toolbar,
         }
     }
 
     fn window(&self) -> WindowOptions {
-        WindowOptions::new("System Monitor")
+        WindowOptions::new(self.model.text("System Monitor", "システムモニター"))
             .size(1120.0, 669.0)
             .resizable(true)
     }
@@ -91,6 +94,7 @@ impl Deref for MonitorView {
 }
 
 struct MonitorModel {
+    language: Language,
     applications: RefCell<HashMap<String, ApplicationPresentation>>,
     icon_cache: RefCell<HashMap<PathBuf, ImageData>>,
     processes: RefCell<Vec<ProcessInfo>>,
@@ -103,8 +107,9 @@ struct MonitorModel {
 }
 
 impl MonitorModel {
-    fn new() -> Self {
+    fn new(language: Language) -> Self {
         Self {
+            language,
             applications: RefCell::new(load_applications()),
             icon_cache: RefCell::new(HashMap::new()),
             processes: RefCell::new(Vec::new()),
@@ -115,6 +120,10 @@ impl MonitorModel {
             row_interactions: RefCell::new(HashMap::new()),
             filter_key: RefCell::new((0, String::new())),
         }
+    }
+
+    fn text<'a>(&self, english: &'a str, japanese: &'a str) -> &'a str {
+        self.language.text(english, japanese)
     }
 }
 
@@ -217,17 +226,18 @@ impl MonitorView {
         processes
     }
 
-    fn uptime() -> String {
+    fn uptime(&self) -> String {
         let Some(seconds) = processes::uptime_seconds() else {
             return "—".to_owned();
         };
         let days = seconds / 86_400;
         let hours = (seconds % 86_400) / 3_600;
         let minutes = (seconds % 3_600) / 60;
-        if days > 0 {
-            format!("{days}d {hours}h")
-        } else {
-            format!("{hours}h {minutes:02}m")
+        match (self.language, days > 0) {
+            (Language::English, true) => format!("{days}d {hours}h"),
+            (Language::English, false) => format!("{hours}h {minutes:02}m"),
+            (Language::Japanese, true) => format!("{days}日 {hours}時間"),
+            (Language::Japanese, false) => format!("{hours}時間 {minutes}分"),
         }
     }
 
@@ -263,12 +273,12 @@ impl MonitorView {
         let cards = match self.category.get() {
             1 => vec![
                 (
-                    "Mapped Memory",
+                    self.text("Mapped Memory", "マップ済みメモリ"),
                     format_bytes(total_memory),
-                    "Across live processes".to_owned(),
+                    self.text("Across live processes", "全プロセスの合計").to_owned(),
                 ),
                 (
-                    "Largest Process",
+                    self.text("Largest Process", "使用量が最多"),
                     largest
                         .map(|process| format_bytes(process.memory_bytes))
                         .unwrap_or_else(|| "—".to_owned()),
@@ -280,97 +290,100 @@ impl MonitorView {
                                 .map(|application| application.name.clone())
                                 .unwrap_or_else(|| fallback_process_name(&process.name))
                         })
-                        .unwrap_or_else(|| "No processes".to_owned()),
+                        .unwrap_or_else(|| self.text("No processes", "プロセスなし").to_owned()),
                 ),
                 (
-                    "Processes",
+                    self.text("Processes", "プロセス数"),
                     count.to_string(),
-                    "Live kernel processes".to_owned(),
+                    self.text("Live kernel processes", "実行中と待機中のプロセス").to_owned(),
                 ),
-                ("Uptime", Self::uptime(), "Since system start".to_owned()),
+                (self.text("Uptime", "稼働時間"), self.uptime(), self.text("Since system start", "システム起動から").to_owned()),
             ],
             2 => vec![
                 (
-                    "Relative Load",
+                    self.text("Relative Load", "相対負荷"),
                     format!("{total_cpu:.1}%"),
-                    "CPU-derived impact".to_owned(),
+                    self.text("CPU-derived impact", "CPU使用率から推定").to_owned(),
                 ),
                 (
-                    "Active",
+                    self.text("Active", "処理中"),
                     running.to_string(),
-                    "Running processes".to_owned(),
+                    self.text("Running processes", "稼働中のプロセス").to_owned(),
                 ),
                 (
-                    "Threads",
+                    self.text("Threads", "スレッド数"),
                     total_threads.to_string(),
-                    "Across all processes".to_owned(),
+                    self.text("Across all processes", "全プロセスの合計").to_owned(),
                 ),
-                ("Uptime", Self::uptime(), "Since system start".to_owned()),
+                (self.text("Uptime", "稼働時間"), self.uptime(), self.text("Since system start", "システム起動から").to_owned()),
             ],
             3 => vec![
                 (
-                    "Data Read",
+                    self.text("Data Read", "読み込み量"),
                     "—".to_owned(),
-                    "Accounting not available yet".to_owned(),
+                    self.text("Accounting not available yet", "計測情報なし").to_owned(),
                 ),
                 (
-                    "Data Written",
+                    self.text("Data Written", "書き込み量"),
                     "—".to_owned(),
-                    "Accounting not available yet".to_owned(),
+                    self.text("Accounting not available yet", "計測情報なし").to_owned(),
                 ),
                 (
-                    "Processes",
+                    self.text("Processes", "プロセス数"),
                     count.to_string(),
-                    "Live kernel processes".to_owned(),
+                    self.text("Live kernel processes", "実行中と待機中のプロセス").to_owned(),
                 ),
-                ("Uptime", Self::uptime(), "Since system start".to_owned()),
+                (self.text("Uptime", "稼働時間"), self.uptime(), self.text("Since system start", "システム起動から").to_owned()),
             ],
             4 => vec![
                 (
-                    "Received",
+                    self.text("Received", "受信量"),
                     "—".to_owned(),
-                    "Accounting not available yet".to_owned(),
+                    self.text("Accounting not available yet", "計測情報なし").to_owned(),
                 ),
                 (
-                    "Sent",
+                    self.text("Sent", "送信量"),
                     "—".to_owned(),
-                    "Accounting not available yet".to_owned(),
+                    self.text("Accounting not available yet", "計測情報なし").to_owned(),
                 ),
                 (
-                    "Processes",
+                    self.text("Processes", "プロセス数"),
                     count.to_string(),
-                    "Live kernel processes".to_owned(),
+                    self.text("Live kernel processes", "実行中と待機中のプロセス").to_owned(),
                 ),
-                ("Uptime", Self::uptime(), "Since system start".to_owned()),
+                (self.text("Uptime", "稼働時間"), self.uptime(), self.text("Since system start", "システム起動から").to_owned()),
             ],
             _ => vec![
                 (
-                    "CPU Load",
+                    self.text("CPU Load", "CPU負荷"),
                     format!("{total_cpu:.1}%"),
-                    "Across all processors".to_owned(),
+                    self.text("Across all processors", "全CPUの合計").to_owned(),
                 ),
                 (
-                    "Running",
+                    self.text("Running", "稼働中"),
                     running.to_string(),
-                    "Active processes".to_owned(),
+                    self.text("Active processes", "処理中のプロセス").to_owned(),
                 ),
                 (
-                    "Threads",
+                    self.text("Threads", "スレッド数"),
                     total_threads.to_string(),
-                    "Across all processes".to_owned(),
+                    self.text("Across all processes", "全プロセスの合計").to_owned(),
                 ),
-                ("Uptime", Self::uptime(), "Since system start".to_owned()),
+                (self.text("Uptime", "稼働時間"), self.uptime(), self.text("Since system start", "システム起動から").to_owned()),
             ],
         };
         cards
     }
     fn notice(&self) -> String {
-        self.error.borrow().as_ref().map(|error| format!("Could not refresh: {error}. Showing the last available snapshot."))
+        self.error.borrow().as_ref().map(|error| match self.language {
+            Language::English => format!("Could not refresh: {error}. Showing the last available snapshot."),
+            Language::Japanese => format!("更新できませんでした。前回のデータを表示しています。{error}"),
+        })
             .unwrap_or_else(|| match self.category.get() {
-                2 => "Energy impact is estimated from CPU activity; power consumption is not measured.".into(),
-                3 => "Per-process disk activity is not available yet.".into(),
-                4 => "Per-process network activity is not available yet.".into(),
-                _ => "Processes · Highest usage first".into(),
+                2 => self.text("Energy impact is estimated from CPU activity; power consumption is not measured.", "エネルギーへの影響はCPU使用率から推定しています。消費電力は計測していません。").into(),
+                3 => self.text("Per-process disk activity is not available yet.", "プロセスごとのディスク使用量は取得できません。").into(),
+                4 => self.text("Per-process network activity is not available yet.", "プロセスごとのネットワーク使用量は取得できません。").into(),
+                _ => self.text("Processes · Highest usage first", "使用量の多い順に表示しています。").into(),
             })
     }
 }
@@ -554,13 +567,13 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn energy_impact(cpu_percent: f32) -> &'static str {
+fn energy_impact(cpu_percent: f32, language: Language) -> &'static str {
     if cpu_percent >= 50.0 {
-        "High"
+        language.text("High", "高")
     } else if cpu_percent >= 10.0 {
-        "Medium"
+        language.text("Medium", "中")
     } else {
-        "Low"
+        language.text("Low", "低")
     }
 }
 
@@ -586,7 +599,11 @@ mod ui_tests {
     };
 
     pub(super) fn model() -> Rc<MonitorModel> {
-        let model = Rc::new(MonitorModel::new());
+        model_in_language(Language::English)
+    }
+
+    pub(super) fn model_in_language(language: Language) -> Rc<MonitorModel> {
+        let model = Rc::new(MonitorModel::new(language));
         *model.processes.borrow_mut() = (1..=100)
             .map(|pid| ProcessInfo {
                 pid,

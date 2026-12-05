@@ -7,19 +7,24 @@ pub(super) struct MonitorToolbar {
     search: Rc<TextField>,
 }
 impl MonitorToolbar {
-    pub(super) fn new(category: Binding<usize>, search: Binding<String>) -> Self {
+    pub(super) fn new(
+        category: Binding<usize>,
+        search: Binding<String>,
+        language: Language,
+    ) -> Self {
         Self {
             category: Rc::new(
                 SegmentedControl::new(category)
+                    .accessibility_label(language.text("Resource category", "測定項目"))
                     .item(0, "CPU")
-                    .item(1, "Memory")
-                    .item(2, "Energy")
-                    .item(3, "Disk")
-                    .item(4, "Network"),
+                    .item(1, language.text("Memory", "メモリ"))
+                    .item(2, language.text("Energy", "エネルギー"))
+                    .item(3, language.text("Disk", "ディスク"))
+                    .item(4, language.text("Network", "ネットワーク")),
             ),
             search: Rc::new(
                 TextField::new(search)
-                    .placeholder("Name or PID")
+                    .placeholder(language.text("Name or PID", "プロセス名またはPID"))
                     .leading_symbol(SymbolName::Search)
                     .size(TextFieldSize::Small),
             ),
@@ -82,7 +87,7 @@ impl View for MonitorToolbar {
 
 pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
     let filtered = Rc::new(view.filtered());
-    let columns = process_columns(width, view.category.get(), theme);
+    let columns = process_columns(width, view, theme);
     let wide = width >= theme.layout.navigation_sidebar_width * 4.0;
     let metric_width = width / if wide { 4.0 } else { 2.0 };
     let metric = |(label, value, detail): (&str, String, String)| {
@@ -126,11 +131,12 @@ pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
                 .child(second),
         )
     };
-    let count = Text::caption(format!(
-        "{} of {} processes · Updated every second",
-        filtered.len(),
-        view.processes.borrow().len()
-    ))
+    let shown = filtered.len();
+    let total = view.processes.borrow().len();
+    let count = Text::caption(match view.language {
+        Language::English => format!("{shown} of {total} processes · Updated every second"),
+        Language::Japanese => format!("{total}件中{shown}件を表示 · 1秒ごとに更新"),
+    })
     .single_line(true)
     .tone(TextTone::Secondary);
     let mut footer = VStack::new()
@@ -146,14 +152,7 @@ pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
     });
     if let Some(process) = selected {
         footer = footer.child(
-            Text::metadata(format!(
-                "PID {} · {} · {:.1}% CPU · {} memory · {} threads",
-                process.pid,
-                process.state.label(),
-                process.cpu_percent,
-                format_bytes(process.memory_bytes),
-                process.thread_count
-            ))
+            Text::metadata(selection_description(&process, view.language))
             .single_line(true),
         );
     }
@@ -169,7 +168,7 @@ pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
         )
         .child(
             DataTable::new(
-                "Processes",
+                view.text("Processes", "プロセス一覧"),
                 columns,
                 ProcessScroll {
                     view: view.clone(),
@@ -182,27 +181,37 @@ pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
         .child(Toolbar::bottom(footer))
 }
 
-fn process_columns(width: f32, category: usize, theme: &Theme) -> DataTableColumns {
-    let headings = match category {
-        1 => ["Process Name", "Memory", "% CPU", "Threads", "PID", "State"],
-        2 => ["Process Name", "Impact", "% CPU", "Threads", "PID", "State"],
+fn selection_description(process: &ProcessInfo, language: Language) -> String {
+    let ProcessInfo { pid, state, cpu_percent, memory_bytes, thread_count, .. } = process;
+    let status = state.label(language);
+    let memory = format_bytes(*memory_bytes);
+    match language {
+        Language::English => format!("PID {pid} · {status} · {cpu_percent:.1}% CPU · {memory} memory · {thread_count} threads"),
+        Language::Japanese => format!("PID {pid} · {status} · CPU {cpu_percent:.1}% · メモリ {memory} · {thread_count}スレッド"),
+    }
+}
+
+fn process_columns(width: f32, view: &MonitorView, theme: &Theme) -> DataTableColumns {
+    let headings = match view.category.get() {
+        1 => [view.text("Process Name", "プロセス名"), view.text("Memory", "メモリ"), "% CPU", view.text("Threads", "スレッド"), "PID", view.text("State", "状態")],
+        2 => [view.text("Process Name", "プロセス名"), view.text("Impact", "影響"), "% CPU", view.text("Threads", "スレッド"), "PID", view.text("State", "状態")],
         3 => [
-            "Process Name",
-            "Data Read",
-            "Data Written",
-            "Threads",
+            view.text("Process Name", "プロセス名"),
+            view.text("Data Read", "読み込み"),
+            view.text("Data Written", "書き込み"),
+            view.text("Threads", "スレッド"),
             "PID",
-            "State",
+            view.text("State", "状態"),
         ],
         4 => [
-            "Process Name",
-            "Received",
-            "Sent",
-            "Threads",
+            view.text("Process Name", "プロセス名"),
+            view.text("Received", "受信"),
+            view.text("Sent", "送信"),
+            view.text("Threads", "スレッド"),
             "PID",
-            "State",
+            view.text("State", "状態"),
         ],
-        _ => ["Process Name", "% CPU", "Memory", "Threads", "PID", "State"],
+        _ => [view.text("Process Name", "プロセス名"), "% CPU", view.text("Memory", "メモリ"), view.text("Threads", "スレッド"), "PID", view.text("State", "状態")],
     };
     let entries = if width < theme.layout.navigation_sidebar_width * 3.0 {
         // Keep identity and the category's primary metric readable first.
@@ -339,23 +348,24 @@ impl ProcessList {
         let memory = format_bytes(process.memory_bytes);
         let (primary, secondary) = match self.view.category.get() {
             1 => (memory, cpu),
-            2 => (energy_impact(process.cpu_percent).into(), cpu),
+            2 => (energy_impact(process.cpu_percent, self.view.language).into(), cpu),
             3 | 4 => ("—".into(), "—".into()),
             _ => (cpu, memory),
         };
-        let label = format!(
-            "{name}, PID {}, {primary}, {secondary}, {} threads, {}",
-            process.pid,
-            process.thread_count,
-            process.state.label()
-        );
+        let status = process.state.label(self.view.language);
+        let pid = process.pid;
+        let threads = process.thread_count;
+        let label = match self.view.language {
+            Language::English => format!("{name}, PID {pid}, {primary}, {secondary}, {threads} threads, {status}"),
+            Language::Japanese => format!("{name}、PID {pid}、{primary}、{secondary}、{threads}スレッド、{status}"),
+        };
         let values = [
             name,
             primary,
             secondary,
             process.thread_count.to_string(),
             process.pid.to_string(),
-            process.state.label().into(),
+            status.into(),
         ];
         let icon_size = theme.layout.compact_icon_size;
         let content = columns.row(width, theme, |index, alignment| {
@@ -393,7 +403,6 @@ impl ProcessList {
             .or_default()
             .clone();
         let model = self.view.model.clone();
-        let pid = process.pid;
         ListRow::with_interaction(interaction, label)
             .content(content)
             .adjacent_rows(index > 0, index + 1 < self.filtered.len())
@@ -427,7 +436,7 @@ impl View for ProcessList {
                             .error
                             .borrow()
                             .clone()
-                            .unwrap_or_else(|| "No matching processes".into()),
+                            .unwrap_or_else(|| self.view.text("No matching processes", "一致するプロセスがありません").into()),
                     )
                     .tone(TextTone::Secondary),
                 )
@@ -448,7 +457,7 @@ impl View for ProcessList {
                 interaction.reset();
             }
         }
-        let columns = process_columns(bounds.size.width, self.view.category.get(), context.theme);
+        let columns = process_columns(bounds.size.width, &self.view, context.theme);
         for index in visible {
             self.row(index, bounds.size.width, context.theme, &columns)
                 .paint(Self::frame(bounds, index, height), context);
@@ -462,7 +471,7 @@ impl View for ProcessList {
     ) -> EventResult {
         let mut result = EventResult::Ignored;
         let height = Self::row_height(&context.measure_context());
-        let columns = process_columns(bounds.size.width, self.view.category.get(), context.theme());
+        let columns = process_columns(bounds.size.width, &self.view, context.theme());
         for index in self.visible(height) {
             result = result.merge(
                 self.row(index, bounds.size.width, context.theme(), &columns)
@@ -500,7 +509,7 @@ mod tests {
                 view: view.clone(),
                 viewport_height: 160.0,
             };
-            let columns = process_columns(1000.0, view.category.get(), &theme);
+            let columns = process_columns(1000.0, &view, &theme);
             let row = rows.row(0, 1000.0, &theme, &columns);
             let frame = Rect::new(0.0, 0.0, 1000.0, DataTable::uniform_row_height(&theme, &theme.typography, 1.0));
             let mut measurer = TextMeasurer::new();
@@ -606,7 +615,7 @@ mod tests {
             filtered: Rc::new(view.filtered()),
             viewport_height: frame.size.height,
         };
-        let columns = process_columns(frame.size.width, view.category.get(), &theme);
+        let columns = process_columns(frame.size.width, &view, &theme);
         let first = rows.row(0, frame.size.width, &theme, &columns);
         let tracked = first.interaction().clone();
         first.handle_event(
@@ -655,7 +664,7 @@ mod tests {
     fn native_toolbar_wraps_without_overlapping_or_losing_search() {
         let category = State::new(0);
         let search = State::new(String::new());
-        let toolbar = Toolbar::new(MonitorToolbar::new(category.binding(), search.binding()));
+        let toolbar = Toolbar::new(MonitorToolbar::new(category.binding(), search.binding(), Language::English));
         let theme = Theme::LIGHT;
         let mut measurer = TextMeasurer::new();
         for width in [360.0, 480.0, 720.0, 1120.0] {
@@ -708,6 +717,56 @@ mod tests {
         }
         assert_eq!(app.search.get(), "worker");
         assert!(app.toolbar.search.interaction().is_focused());
+    }
+
+    #[test]
+    fn both_language_profiles_keep_the_process_name_and_numeric_evidence() {
+        for (language, heading, state_label, search_label) in [
+            (Language::English, "Process Name", "Sleeping", "Name or PID"),
+            (Language::Japanese, "プロセス名", "待機中", "プロセス名またはPID"),
+        ] {
+            let model = crate::ui_tests::model_in_language(language);
+            let category = State::new(0);
+            let search = State::new("worker-100".into());
+            let view = MonitorView::new(category.clone(), search.clone(), model);
+            let process = &view.filtered()[0];
+            assert_eq!(process.pid, 100);
+            assert_eq!(process.name, "worker-100");
+            assert_eq!(process.state.label(language), state_label);
+            assert!(selection_description(process, language).contains("100.0%"));
+            assert!(selection_description(process, language).contains(state_label));
+            search.set(String::new());
+            let toolbar = Toolbar::new(MonitorToolbar::new(category.binding(), search.binding(), language));
+
+            for theme in [&Theme::LIGHT, &Theme::DARK] {
+                for width in [480.0, 1120.0] {
+                    let mut list = DisplayList::new();
+                    let mut text = TextMeasurer::new();
+                    let size = toolbar.measure(
+                        Constraints::loose(Size::new(width, 300.0)),
+                        &mut MeasureContext { theme, typography: &theme.typography, text_measurer: &mut text },
+                    );
+                    toolbar.paint(Rect::new(0.0, 0.0, width, size.height), &mut PaintContext::new(
+                        &mut list, theme, &theme.typography, &mut text,
+                    ));
+                    let toolbar_labels: Vec<_> = list.commands().iter().filter_map(|draw| match draw {
+                        DrawCommand::DrawText { command } => Some(command.text.as_str()),
+                        _ => None,
+                    }).collect();
+                    assert!(toolbar_labels.contains(&search_label), "{language:?} at {width}: {toolbar_labels:?}");
+                    view.last_refresh.set(Some(Instant::now()));
+                    list.clear();
+                    view.paint(Rect::new(0.0, 0.0, width, 606.0), &mut PaintContext::new(
+                        &mut list, theme, &theme.typography, &mut text,
+                    ));
+                    for label in [heading, "worker-100", "100.0%"] {
+                        assert!(list.commands().iter().any(|cmd| matches!(cmd,
+                            DrawCommand::DrawText { command } if command.text == label)),
+                            "{language:?} at {width}: {label}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -26,4 +26,5 @@ requires = [
     "ipc.server",
     "window.create",
     "process.inspect",
+    "settings.read",
 ]

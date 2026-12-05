@@ -1,3 +1,4 @@
+use appcore::localization::Language;
 use std::io;
 
 pub const RECORD_SIZE: usize = 104;
@@ -13,12 +14,12 @@ pub enum ProcessState {
 }
 
 impl ProcessState {
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Running => "Running",
-            Self::Sleeping => "Sleeping",
-            Self::Zombie => "Zombie",
-            Self::Unknown(_) => "Unknown",
+            Self::Running => language.text("Running", "稼働中"),
+            Self::Sleeping => language.text("Sleeping", "待機中"),
+            Self::Zombie => language.text("Zombie", "回収待ち"),
+            Self::Unknown(_) => language.text("Unknown", "不明"),
         }
     }
 }
