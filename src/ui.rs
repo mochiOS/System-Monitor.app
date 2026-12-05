@@ -81,7 +81,7 @@ impl View for MonitorToolbar {
 
 pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
     let filtered = Rc::new(view.filtered());
-    let columns = Columns::new(width, view.category.get(), theme);
+    let columns = process_columns(width, view.category.get(), theme);
     let wide = width >= theme.layout.navigation_sidebar_width * 4.0;
     let metric_width = width / if wide { 4.0 } else { 2.0 };
     let metric = |(label, value, detail): (&str, String, String)| {
@@ -167,110 +167,62 @@ pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
                 .flex_shrink(0.0),
         )
         .child(
-            Surface::sidebar()
-                .content(ColumnHeader { columns })
-                .layout()
-                .flex_shrink(0.0),
-        )
-        .child(Divider::new())
-        .child(
-            ProcessScroll {
-                view: view.clone(),
-                filtered,
-            }
+            DataTable::new(
+                "Processes",
+                columns,
+                ProcessScroll {
+                    view: view.clone(),
+                    filtered,
+                },
+            )
             .layout()
             .flex_grow(1.0),
         )
         .child(Toolbar::bottom(footer))
 }
 
-// There is no native table component yet. These columns only arrange standard
-// text/icon views; ListRow owns appearance, focus, hover and selection behavior.
-#[derive(Clone)]
-struct Columns {
-    entries: Vec<(usize, f32)>,
-    headings: [&'static str; 6],
-}
-impl Columns {
-    fn new(width: f32, category: usize, theme: &Theme) -> Self {
-        let headings = match category {
-            1 => ["Process Name", "Memory", "% CPU", "Threads", "PID", "State"],
-            2 => ["Process Name", "Impact", "% CPU", "Threads", "PID", "State"],
-            3 => [
-                "Process Name",
-                "Data Read",
-                "Data Written",
-                "Threads",
-                "PID",
-                "State",
-            ],
-            4 => [
-                "Process Name",
-                "Received",
-                "Sent",
-                "Threads",
-                "PID",
-                "State",
-            ],
-            _ => ["Process Name", "% CPU", "Memory", "Threads", "PID", "State"],
-        };
-        let entries = if width < theme.layout.navigation_sidebar_width * 3.0 {
-            // Keep identity and the category's primary metric readable first.
-            vec![(0, 0.55), (1, 0.25), (4, 0.20)]
+fn process_columns(width: f32, category: usize, theme: &Theme) -> DataTableColumns {
+    let headings = match category {
+        1 => ["Process Name", "Memory", "% CPU", "Threads", "PID", "State"],
+        2 => ["Process Name", "Impact", "% CPU", "Threads", "PID", "State"],
+        3 => [
+            "Process Name",
+            "Data Read",
+            "Data Written",
+            "Threads",
+            "PID",
+            "State",
+        ],
+        4 => [
+            "Process Name",
+            "Received",
+            "Sent",
+            "Threads",
+            "PID",
+            "State",
+        ],
+        _ => ["Process Name", "% CPU", "Memory", "Threads", "PID", "State"],
+    };
+    let entries = if width < theme.layout.navigation_sidebar_width * 3.0 {
+        // Keep identity and the category's primary metric readable first.
+        vec![(0, 0.55), (1, 0.25), (4, 0.20)]
+    } else {
+        vec![
+            (0, 0.37),
+            (1, 0.12),
+            (2, 0.14),
+            (3, 0.11),
+            (4, 0.10),
+            (5, 0.16),
+        ]
+    };
+    DataTableColumns::new(entries.into_iter().map(|(index, weight)| {
+        DataTableColumn::new(index, headings[index], weight).alignment(if (1..=4).contains(&index) {
+            TextAlignment::End
         } else {
-            vec![
-                (0, 0.37),
-                (1, 0.12),
-                (2, 0.14),
-                (3, 0.11),
-                (4, 0.10),
-                (5, 0.16),
-            ]
-        };
-        Self { entries, headings }
-    }
-    fn stack(&self, width: f32, theme: &Theme, cells: impl Fn(usize) -> Box<dyn View>) -> HStack {
-        // Native Scroll overlays its thumb. Share this gutter with headers so
-        // the trailing PID column never paints underneath it in compact mode.
-        let width = (width - theme.scrollbar.thickness - theme.scrollbar.inset * 2.0).max(0.0);
-        let mut row = HStack::new()
-            .alignment(StackAlignment::Center)
-            .gap(StackGap::None);
-        for &(index, fraction) in &self.entries {
-            row = row.child(cells(index).width(width.max(0.0) * fraction));
-        }
-        row
-    }
-}
-struct ColumnHeader {
-    columns: Columns,
-}
-impl View for ColumnHeader {
-    fn measure(&self, c: Constraints, context: &mut MeasureContext<'_>) -> Size {
-        c.constrain(Size::new(
-            c.maximum.width,
-            context.theme.controls.small_height + context.theme.spacing.small,
-        ))
-    }
-    fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
-        let inset = context.theme.list.row_padding;
-        self.columns
-            .stack(bounds.size.width, context.theme, |index| {
-                Box::new(
-                    Padding::symmetric(inset, 0.0).content(
-                        Text::caption(self.columns.headings[index])
-                            .single_line(true)
-                            .tone(TextTone::Secondary)
-                            .alignment(if (1..=4).contains(&index) {
-                                TextAlignment::End
-                            } else {
-                                TextAlignment::Start
-                            }),
-                    ),
-                )
-            })
-            .paint(bounds, context);
-    }
+            TextAlignment::Start
+        })
+    }))
 }
 
 struct ProcessScroll {
@@ -320,7 +272,7 @@ impl ProcessList {
             .min(self.filtered.len());
         start.min(end)..end
     }
-    fn row(&self, index: usize, width: f32, theme: &Theme) -> ListRow {
+    fn row(&self, index: usize, width: f32, theme: &Theme, columns: &DataTableColumns) -> ListRow {
         let process = &self.filtered[index];
         let presentation = self.view.applications.borrow().get(&process.name).cloned();
         let name = presentation
@@ -357,17 +309,11 @@ impl ProcessList {
             process.pid.to_string(),
             process.state.label().into(),
         ];
-        let columns = Columns::new(width, self.view.category.get(), theme);
-        let inset = theme.list.row_padding;
         let icon_size = theme.layout.compact_icon_size;
-        let content = columns.stack(width, theme, |index| {
+        let content = columns.row(width, theme, |index, alignment| {
             let text = Text::label(values[index].clone())
                 .single_line(true)
-                .alignment(if (1..=4).contains(&index) {
-                    TextAlignment::End
-                } else {
-                    TextAlignment::Start
-                });
+                .alignment(alignment);
             let cell: Box<dyn View> = if index == 0 {
                 let leading: Box<dyn View> = if let Some(icon) = &icon {
                     Box::new(
@@ -389,7 +335,7 @@ impl ProcessList {
             } else {
                 Box::new(text)
             };
-            Box::new(Padding::symmetric(inset, 0.0).content(cell))
+            cell
         });
         let interaction = self
             .view
@@ -450,8 +396,9 @@ impl View for ProcessList {
                 interaction.reset();
             }
         }
+        let columns = process_columns(bounds.size.width, self.view.category.get(), context.theme);
         for index in visible {
-            self.row(index, bounds.size.width, context.theme)
+            self.row(index, bounds.size.width, context.theme, &columns)
                 .paint(Self::frame(bounds, index, height), context);
         }
     }
@@ -463,9 +410,10 @@ impl View for ProcessList {
     ) -> EventResult {
         let mut result = EventResult::Ignored;
         let height = Self::row_height(context.theme());
+        let columns = process_columns(bounds.size.width, self.view.category.get(), context.theme());
         for index in self.visible(context.theme()) {
             result = result.merge(
-                self.row(index, bounds.size.width, context.theme())
+                self.row(index, bounds.size.width, context.theme(), &columns)
                     .handle_event(Self::frame(bounds, index, height), event, context),
             );
         }
@@ -493,14 +441,15 @@ mod tests {
 
     #[test]
     fn standard_rows_select_on_release_and_inherit_theme_selection_colors() {
-        for theme in [Theme::LIGHT, Theme::DARK] {
+        for theme in [Theme::LIGHT, Theme::DARK, Theme::MATERIAL_LIGHT, Theme::MATERIAL_DARK] {
             let view = view();
             let rows = ProcessList {
                 filtered: Rc::new(view.filtered()),
                 view: view.clone(),
                 viewport_height: 160.0,
             };
-            let row = rows.row(0, 1000.0, &theme);
+            let columns = process_columns(1000.0, view.category.get(), &theme);
+            let row = rows.row(0, 1000.0, &theme, &columns);
             let frame = Rect::new(0.0, 0.0, 1000.0, ProcessList::row_height(&theme));
             let mut measurer = TextMeasurer::new();
             let mut context = EventContext::new(&theme, &theme.typography, &mut measurer);
@@ -524,7 +473,7 @@ mod tests {
             );
             assert_eq!(view.selected_pid.get(), Some(100));
             let mut list = DisplayList::new();
-            rows.row(0, 1000.0, &theme).paint(
+            rows.row(0, 1000.0, &theme, &columns).paint(
                 frame,
                 &mut PaintContext::new(&mut list, &theme, &theme.typography, &mut measurer),
             );
@@ -545,7 +494,8 @@ mod tests {
             filtered: Rc::new(view.filtered()),
             viewport_height: frame.size.height,
         };
-        let first = rows.row(0, frame.size.width, &theme);
+        let columns = process_columns(frame.size.width, view.category.get(), &theme);
+        let first = rows.row(0, frame.size.width, &theme, &columns);
         let tracked = first.interaction().clone();
         first.handle_event(
             Rect::new(0.0, 0.0, frame.size.width, ProcessList::row_height(&theme)),
