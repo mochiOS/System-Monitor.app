@@ -242,7 +242,7 @@ impl ProcessScroll {
 impl ProcessScroll {
     fn navigate(&self, bounds: Rect, key: Key, context: &mut EventContext<'_>) -> bool {
         let processes = &self.filtered;
-        let row_height = ProcessList::row_height(context.theme());
+        let row_height = ProcessList::row_height(&context.measure_context());
         let scroll = &self.view.scroll;
         let current = {
             let rows = self.view.row_interactions.borrow();
@@ -308,14 +308,15 @@ struct ProcessList {
     viewport_height: f32,
 }
 impl ProcessList {
-    fn row_height(theme: &Theme) -> f32 {
-        theme.controls.small_height + theme.spacing.small * 2.0
+    fn row_height(context: &MeasureContext<'_>) -> f32 {
+        DataTable::uniform_row_height(
+            context.theme, context.typography, context.text_measurer.font_scale(),
+        )
     }
-    fn visible(&self, theme: &Theme) -> std::ops::Range<usize> {
-        let h = Self::row_height(theme);
-        let start = (self.view.scroll.offset_y() / h).floor() as usize;
+    fn visible(&self, row_height: f32) -> std::ops::Range<usize> {
+        let start = (self.view.scroll.offset_y() / row_height).floor() as usize;
         let end = start
-            .saturating_add((self.viewport_height.max(0.0) / h).ceil() as usize + 2)
+            .saturating_add((self.viewport_height.max(0.0) / row_height).ceil() as usize + 2)
             .min(self.filtered.len());
         start.min(end)..end
     }
@@ -412,7 +413,7 @@ impl View for ProcessList {
     fn measure(&self, c: Constraints, context: &mut MeasureContext<'_>) -> Size {
         c.constrain(Size::new(
             c.maximum.width,
-            self.filtered.len() as f32 * Self::row_height(context.theme),
+            self.filtered.len() as f32 * Self::row_height(context),
         ))
     }
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
@@ -432,8 +433,12 @@ impl View for ProcessList {
                 )
                 .paint(bounds, context);
         }
-        let height = Self::row_height(context.theme);
-        let visible = self.visible(context.theme);
+        let height = Self::row_height(&MeasureContext {
+            theme: context.theme,
+            typography: context.typography,
+            text_measurer: &mut *context.text_measurer,
+        });
+        let visible = self.visible(height);
         for (pid, interaction) in self.view.row_interactions.borrow().iter() {
             if !self.filtered[visible.clone()]
                 .iter()
@@ -456,9 +461,9 @@ impl View for ProcessList {
         context: &mut EventContext<'_>,
     ) -> EventResult {
         let mut result = EventResult::Ignored;
-        let height = Self::row_height(context.theme());
+        let height = Self::row_height(&context.measure_context());
         let columns = process_columns(bounds.size.width, self.view.category.get(), context.theme());
-        for index in self.visible(context.theme()) {
+        for index in self.visible(height) {
             result = result.merge(
                 self.row(index, bounds.size.width, context.theme(), &columns)
                     .handle_event(Self::frame(bounds, index, height), event, context),
@@ -497,7 +502,7 @@ mod tests {
             };
             let columns = process_columns(1000.0, view.category.get(), &theme);
             let row = rows.row(0, 1000.0, &theme, &columns);
-            let frame = Rect::new(0.0, 0.0, 1000.0, ProcessList::row_height(&theme));
+            let frame = Rect::new(0.0, 0.0, 1000.0, DataTable::uniform_row_height(&theme, &theme.typography, 1.0));
             let mut measurer = TextMeasurer::new();
             let mut context = EventContext::new(&theme, &theme.typography, &mut measurer);
             let point = Point::new(100.0, 20.0);
@@ -542,7 +547,7 @@ mod tests {
             table.handle_event(bounds, &key(Key::ArrowDown), &mut context);
             assert_eq!(view.selected_pid.get(), None);
             view.scroll.reset();
-            let first = Rect::new(0.0, 50.0, 810.0, ProcessList::row_height(&theme));
+            let first = Rect::new(0.0, 50.0, 810.0, DataTable::uniform_row_height(&theme, &theme.typography, 1.0));
             table.handle_event(bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(first) }, &mut context);
             for (key_code, pid) in [(Key::End, 1), (Key::Home, 100), (Key::ArrowDown, 99), (Key::ArrowUp, 100)] {
                 assert_eq!(table.handle_event(bounds, &key(key_code), &mut context), EventResult::Consumed);
@@ -551,6 +556,42 @@ mod tests {
                 assert_eq!(view.scroll.offset_y() > 0.0, key_code == Key::End);
             }
         }
+    }
+
+    #[test]
+    fn tall_process_rows_reveal_keyboard_targets_and_preserve_pointer_selection() {
+        use appcore::viewkit::platform::KeyModifiers;
+        let theme = Theme::MATERIAL_DARK;
+        let mut typography = theme.typography;
+        typography.label.size *= 24.0 / 13.0;
+        typography.label.line_height *= 24.0 / 13.0;
+        let height = DataTable::uniform_row_height(&theme, &typography, 1.0);
+        let standard = DataTable::uniform_row_height(&theme, &theme.typography, 1.0);
+        assert!(height > standard);
+        let view = view();
+        let table = ProcessScroll { filtered: Rc::new(view.filtered()), view: view.clone() };
+        let bounds = Rect::new(0.0, 0.0, 810.0, height * 2.5);
+        let mut measurer = TextMeasurer::new();
+        let mut context = EventContext::new(&theme, &typography, &mut measurer);
+        let first = Rect::new(0.0, 0.0, bounds.size.width, height);
+        table.handle_event(bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(first) }, &mut context);
+        assert_eq!(table.handle_event(bounds, &ViewEvent::KeyPressed {
+            key: Key::PageDown,
+            modifiers: KeyModifiers::default(),
+        }, &mut context), EventResult::Consumed);
+        assert_eq!(view.selected_pid.get(), Some(98));
+        assert_eq!(view.scroll.offset_y(), height * 3.0 - bounds.size.height);
+        assert!(view.row_interactions.borrow()[&98].is_focused());
+
+        view.selected_pid.set(None);
+        let click = Point::new(100.0, height * 2.5 - view.scroll.offset_y());
+        for event in [
+            ViewEvent::PointerPressed { position: click, button: PointerButton::Primary },
+            ViewEvent::PointerReleased { position: click, button: PointerButton::Primary },
+        ] {
+            table.handle_event(bounds, &event, &mut context);
+        }
+        assert_eq!(view.selected_pid.get(), Some(98));
     }
 
     #[test]
@@ -569,7 +610,7 @@ mod tests {
         let first = rows.row(0, frame.size.width, &theme, &columns);
         let tracked = first.interaction().clone();
         first.handle_event(
-            Rect::new(0.0, 0.0, frame.size.width, ProcessList::row_height(&theme)),
+            Rect::new(0.0, 0.0, frame.size.width, DataTable::uniform_row_height(&theme, &theme.typography, 1.0)),
             &ViewEvent::PointerPressed {
                 position: Point::new(100.0, 20.0),
                 button: PointerButton::Primary,
@@ -588,7 +629,7 @@ mod tests {
         );
         assert_eq!(
             view.scroll.offset_y(),
-            100.0 * ProcessList::row_height(&theme) - frame.size.height
+            100.0 * DataTable::uniform_row_height(&theme, &theme.typography, 1.0) - frame.size.height
         );
         assert!(list.commands().iter().any(|command| matches!(command, DrawCommand::DrawText { command } if command.text == "worker-1")));
         assert!(view.row_interactions.borrow().len() <= 6);
