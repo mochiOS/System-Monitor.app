@@ -4,6 +4,9 @@ use appcore::viewkit::platform::Key;
 
 pub(super) struct MonitorToolbar {
     category: Rc<SegmentedControl>,
+    category_picker: Rc<Picker>,
+    selected_category: Binding<usize>,
+    category_labels: [&'static str; 5],
     search: Rc<TextField>,
 }
 impl MonitorToolbar {
@@ -12,16 +15,26 @@ impl MonitorToolbar {
         search: Binding<String>,
         language: Language,
     ) -> Self {
+        let category_labels = [
+            "CPU",
+            language.text("Memory", "メモリ"),
+            language.text("Energy", "エネルギー"),
+            language.text("Disk", "ディスク"),
+            language.text("Network", "ネットワーク"),
+        ];
+        let field_name = language.text("Resource category", "測定項目");
+        let mut segments = SegmentedControl::new(category.clone()).accessibility_label(field_name);
+        let mut picker = Picker::new(category_labels[0]).accessibility_label(field_name);
+        for (index, label) in category_labels.iter().copied().enumerate() {
+            let selected = category.clone();
+            picker = picker.option(label, move || selected.set(index));
+            segments = segments.item(index, label);
+        }
         Self {
-            category: Rc::new(
-                SegmentedControl::new(category)
-                    .accessibility_label(language.text("Resource category", "測定項目"))
-                    .item(0, "CPU")
-                    .item(1, language.text("Memory", "メモリ"))
-                    .item(2, language.text("Energy", "エネルギー"))
-                    .item(3, language.text("Disk", "ディスク"))
-                    .item(4, language.text("Network", "ネットワーク")),
-            ),
+            category: Rc::new(segments),
+            category_picker: Rc::new(picker),
+            selected_category: category,
+            category_labels,
             search: Rc::new(
                 TextField::new(search)
                     .placeholder(language.text("Name or PID", "プロセス名またはPID"))
@@ -40,13 +53,18 @@ impl MonitorToolbar {
             .width;
         let search_width = context.theme.layout.navigation_sidebar_width;
         if width < category_width + search_width + context.theme.spacing.large {
-            Box::new(
-                VStack::new()
-                    .alignment(StackAlignment::Stretch)
-                    .gap(StackGap::Small)
-                    .child(self.category.clone())
-                    .child(self.search.clone()),
-            )
+            let content = VStack::new()
+                .alignment(StackAlignment::Stretch)
+                .gap(StackGap::Small);
+            let content = if width < category_width {
+                let selected = self.selected_category.get();
+                let label = self.category_labels.get(selected).unwrap_or(&self.category_labels[0]);
+                self.category_picker.set_label(label);
+                content.child(self.category_picker.clone())
+            } else {
+                content.child(self.category.clone())
+            };
+            Box::new(content.child(self.search.clone()))
         } else {
             Box::new(
                 HStack::new()
@@ -80,6 +98,11 @@ impl View for MonitorToolbar {
         event: &ViewEvent,
         context: &mut EventContext<'_>,
     ) -> EventResult {
+        if matches!(event, ViewEvent::ContextMenuResult { .. })
+            && self.category_picker.handle_event(bounds, event, context).is_consumed()
+        {
+            return EventResult::Consumed;
+        }
         self.content(bounds.size.width, &mut context.measure_context())
             .handle_event(bounds, event, context)
     }
@@ -683,7 +706,7 @@ mod tests {
             );
             let group = nodes
                 .iter()
-                .find(|node| node.role == AccessibilityRole::RadioGroup)
+                .find(|node| matches!(node.role, AccessibilityRole::RadioGroup | AccessibilityRole::ComboBox))
                 .unwrap();
             let search = nodes
                 .iter()
@@ -695,6 +718,73 @@ mod tests {
                 assert!(frame.origin.x + frame.size.width <= width + 0.01);
                 assert!(frame.origin.y + frame.size.height <= size.height + 0.01);
             }
+        }
+    }
+
+    #[test]
+    fn toolbar_shows_and_changes_the_full_category_at_large_text_sizes() {
+        use appcore::viewkit::platform::KeyModifiers;
+
+        for (theme, language, field, energy, network) in [
+            (Theme::MATERIAL_LIGHT, Language::Japanese, "測定項目", "エネルギー", "ネットワーク"),
+            (Theme::MATERIAL_DARK, Language::English, "Resource category", "Energy", "Network"),
+        ] {
+            let category = State::new(2);
+            let search = State::new("worker".into());
+            let toolbar = MonitorToolbar::new(category.binding(), search.binding(), language);
+            let mut typography = theme.typography;
+            for style in [&mut typography.label, &mut typography.caption] {
+                style.size *= 24.0 / 13.0;
+                style.line_height *= 24.0 / 13.0;
+            }
+            let paint = |width: f32| {
+                let mut text = TextMeasurer::new();
+                let size = toolbar.measure(
+                    Constraints::loose(Size::new(width, 260.0)),
+                    &mut MeasureContext { theme: &theme, typography: &typography,
+                                          text_measurer: &mut text },
+                );
+                let bounds = Rect::new(0.0, 0.0, width, size.height);
+                let mut list = DisplayList::new();
+                let mut nodes = Vec::new();
+                toolbar.paint(bounds, &mut PaintContext::new(
+                    &mut list, &theme, &typography, &mut text,
+                ).with_accessibility_nodes(&mut nodes));
+                (bounds, list, nodes)
+            };
+            let (bounds, list, nodes) = paint(410.0);
+            let picker = nodes.iter().find(|node| node.role == AccessibilityRole::ComboBox)
+                .expect("the constrained toolbar should expose a category picker");
+            assert_eq!(picker.label.as_deref(), Some(field));
+            assert_eq!(picker.value.as_deref(), Some(energy));
+            assert!(list.commands().iter().any(|command| matches!(command,
+                DrawCommand::DrawText { command } if command.text == energy)));
+            let mut input_text = TextMeasurer::new();
+            let mut context = EventContext::new(&theme, &typography, &mut input_text);
+            toolbar.handle_event(bounds, &ViewEvent::KeyboardFocusRequested {
+                bounds: Some(picker.bounds),
+            }, &mut context);
+            toolbar.handle_event(bounds, &ViewEvent::KeyPressed {
+                key: Key::Enter, modifiers: KeyModifiers::default(),
+            }, &mut context);
+            let menu = context.take_context_menu_request().expect("keyboard opens the category menu");
+            assert_eq!(menu.items.len(), 5);
+            assert_eq!(menu.items[2].label, energy);
+            assert!(menu.items[2].checked);
+            assert_eq!(menu.items[4].label, network);
+            toolbar.handle_event(bounds, &ViewEvent::ContextMenuResult {
+                request_id: menu.request_id, command_id: Some(menu.items[4].command_id),
+            }, &mut context);
+            assert_eq!(category.get(), 4);
+            assert_eq!(search.get(), "worker");
+            let (_, list, nodes) = paint(410.0);
+            assert!(nodes.iter().any(|node| node.identity == picker.identity
+                && node.focused && node.value.as_deref() == Some(network)));
+            assert!(list.commands().iter().any(|command| matches!(command,
+                DrawCommand::DrawText { command } if command.text == network)));
+            let (_, _, wide_nodes) = paint(1500.0);
+            assert!(wide_nodes.iter().any(|node| node.role == AccessibilityRole::RadioGroup));
+            assert!(wide_nodes.iter().any(|node| node.selected && node.label.as_deref() == Some(network)));
         }
     }
 
