@@ -151,10 +151,7 @@ pub(super) fn content(view: &MonitorView, width: f32, theme: &Theme) -> VStack {
             .cloned()
     });
     if let Some(process) = selected {
-        footer = footer.child(
-            Text::metadata(selection_description(&process, view.language))
-            .single_line(true),
-        );
+        footer = footer.child(Text::metadata(selection_description(&process, view.language)));
     }
     VStack::new()
         .alignment(StackAlignment::Stretch)
@@ -801,6 +798,41 @@ mod tests {
                 assert!(list.commands().iter().any(|cmd| matches!(cmd,
                     DrawCommand::DrawText { command } if command.text.contains("PID 100 · Sleeping"))));
             }
+        }
+    }
+
+    #[test]
+    fn narrow_large_text_keeps_the_selected_process_details_readable() {
+        for (theme, language) in [
+            (Theme::MATERIAL_LIGHT, Language::English),
+            (Theme::MATERIAL_DARK, Language::Japanese),
+            (Theme::MATERIAL_DARK, Language::English),
+            (Theme::MATERIAL_LIGHT, Language::Japanese),
+        ] {
+            let view = MonitorView::new(
+                State::new(0), State::new(String::new()), super::super::ui_tests::model_in_language(language),
+            );
+            view.selected_pid.set(Some(100));
+            let process = view.processes.borrow()[99].clone();
+            let expected = selection_description(&process, language);
+            let width = 400.0;
+            let height = 628.0;
+            let mut typography = theme.typography;
+            typography.caption.size *= 24.0 / 13.0;
+            typography.caption.line_height *= 24.0 / 13.0;
+            let mut text = TextMeasurer::new();
+            let mut display = DisplayList::new();
+            view.paint(
+                Rect::new(0.0, 0.0, width, height),
+                &mut PaintContext::new(&mut display, &theme, &typography, &mut text),
+            );
+            let detail = display.commands().iter().find_map(|item| match item {
+                DrawCommand::DrawText { command } if command.text == expected => Some(command),
+                _ => None,
+            }).expect("the complete selected process details must be rendered at narrow width");
+            assert!(detail.bounds.size.height >= detail.line_height * 2.0);
+            assert!(detail.bounds.origin.y + detail.bounds.size.height <= height + 0.01);
+            assert!(detail.bounds.origin.x + detail.bounds.size.width <= width + 0.01);
         }
     }
 
