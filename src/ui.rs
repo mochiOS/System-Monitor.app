@@ -211,8 +211,8 @@ fn selection_description(process: &ProcessInfo, language: Language) -> String {
     }
 }
 
-fn process_columns(width: f32, view: &MonitorView, theme: &Theme) -> DataTableColumns {
-    let headings = match view.category.get() {
+fn process_column_titles(view: &MonitorView) -> [&'static str; 6] {
+    match view.category.get() {
         1 => [view.text("Process Name", "プロセス名"), view.text("Memory", "メモリ"), "% CPU", view.text("Threads", "スレッド"), "PID", view.text("State", "状態")],
         2 => [view.text("Process Name", "プロセス名"), view.text("Impact", "影響"), "% CPU", view.text("Threads", "スレッド"), "PID", view.text("State", "状態")],
         3 => [
@@ -232,7 +232,26 @@ fn process_columns(width: f32, view: &MonitorView, theme: &Theme) -> DataTableCo
             view.text("State", "状態"),
         ],
         _ => [view.text("Process Name", "プロセス名"), "% CPU", view.text("Memory", "メモリ"), view.text("Threads", "スレッド"), "PID", view.text("State", "状態")],
-    };
+    }
+}
+
+fn process_focus_label(view: &MonitorView, values: &[String; 6]) -> String {
+    let [name, primary, secondary, threads, pid, status] = values.each_ref().map(String::as_str);
+    let [_, primary_title, secondary_title, threads_title, _, status_title] = process_column_titles(view);
+    let primary_title = primary_title.trim_start_matches("% ");
+    let secondary_title = secondary_title.trim_start_matches("% ");
+    let unavailable = view.text("Unavailable", "未計測");
+    let primary = if primary == "—" { unavailable } else { primary };
+    let secondary = if secondary == "—" { unavailable } else { secondary };
+    let separator = view.text(", ", "、");
+    format!(
+        "{name}{separator}PID {pid}{separator}{primary_title} {primary}{separator}{secondary_title} {secondary}\
+         {separator}{status_title} {status}{separator}{threads_title} {threads}"
+    )
+}
+
+fn process_columns(width: f32, view: &MonitorView, theme: &Theme) -> DataTableColumns {
+    let headings = process_column_titles(view);
     let entries = if width < theme.layout.navigation_sidebar_width * 3.0 {
         // Keep identity and the category's primary metric readable first.
         vec![(0, 0.55), (1, 0.25), (4, 0.20)]
@@ -374,11 +393,6 @@ impl ProcessList {
         };
         let status = process.state.label(self.view.language);
         let pid = process.pid;
-        let threads = process.thread_count;
-        let label = match self.view.language {
-            Language::English => format!("{name}, PID {pid}, {primary}, {secondary}, {threads} threads, {status}"),
-            Language::Japanese => format!("{name}、PID {pid}、{primary}、{secondary}、{threads}スレッド、{status}"),
-        };
         let values = [
             name,
             primary,
@@ -387,6 +401,7 @@ impl ProcessList {
             process.pid.to_string(),
             status.into(),
         ];
+        let label = process_focus_label(&self.view, &values);
         let icon_size = theme.layout.compact_icon_size;
         let content = columns.row(width, theme, |index, alignment| {
             let text = Text::label(values[index].clone())
@@ -560,6 +575,47 @@ mod tests {
             );
             assert!(list.commands().iter().any(|command| matches!(command,
                 DrawCommand::DrawText { command } if command.text == "worker-100" && command.color == theme.list.selected_foreground)));
+        }
+    }
+
+    #[test]
+    fn focused_process_rows_name_the_selected_category_metrics_in_both_languages() {
+        use super::super::ui_tests::model_in_language;
+
+        for (language, theme, category, labels) in [
+            (Language::English, Theme::MATERIAL_LIGHT, 0, ["CPU 100.0%", "Memory ", "State Sleeping", "Threads 1"]),
+            (Language::Japanese, Theme::MATERIAL_DARK, 1, ["メモリ ", "CPU 100.0%", "状態 待機中", "スレッド 1"]),
+            (Language::English, Theme::MATERIAL_DARK, 2, ["Impact ", "CPU 100.0%", "State Sleeping", "Threads 1"]),
+            (Language::Japanese, Theme::MATERIAL_LIGHT, 3, ["読み込み 未計測", "書き込み 未計測", "状態 待機中", "スレッド 1"]),
+            (Language::English, Theme::MATERIAL_DARK, 4, ["Received Unavailable", "Sent Unavailable", "State Sleeping", "Threads 1"]),
+        ] {
+            let view = MonitorView::new(State::new(category), State::new("worker-100".into()), model_in_language(language));
+            view.selected_pid.set(Some(100));
+            let rows = ProcessList { filtered: Rc::new(view.filtered()), view: view.clone(), viewport_height: 160.0 };
+            for (width, font_scale) in [(1000.0, 1.0), (480.0, 24.0 / 13.0)] {
+                let columns = process_columns(width, &view, &theme);
+                let row = rows.row(0, width, &theme, &columns);
+                let mut text = TextMeasurer::new();
+                let mut typography = theme.typography;
+                typography.label.size *= font_scale;
+                typography.label.line_height *= font_scale;
+                let height = DataTable::uniform_row_height(&theme, &typography, 1.0);
+                let bounds = Rect::new(0.0, 0.0, width, height);
+                row.handle_event(bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(bounds) },
+                    &mut EventContext::new(&theme, &typography, &mut text));
+                let mut nodes = Vec::new();
+                row.paint(bounds, &mut PaintContext::new(&mut DisplayList::new(), &theme, &typography, &mut text)
+                    .with_accessibility_nodes(&mut nodes));
+                let focused = nodes.iter().find(|node| node.role == AccessibilityRole::ListItem && node.focused)
+                    .expect("keyboard focus must identify the process row");
+                assert!(focused.selected);
+                let label = focused.label.as_deref().unwrap();
+                assert!(label.contains("worker-100") && label.contains("PID 100"), "{label}");
+                for expected in labels {
+                    assert!(label.contains(expected), "unnamed process metric {expected:?} in {label:?}");
+                }
+                assert!(!label.contains('—'));
+            }
         }
     }
 
