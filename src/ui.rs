@@ -274,6 +274,13 @@ fn process_columns(width: f32, view: &MonitorView, theme: &Theme) -> DataTableCo
     }))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct VisibleProcessFocus {
+    pid: u64,
+    index: usize,
+    offset: f32,
+}
+
 struct ProcessScroll {
     view: MonitorView,
     filtered: Rc<Vec<ProcessInfo>>,
@@ -286,19 +293,28 @@ impl ProcessScroll {
             viewport_height: height,
         })
     }
-}
-impl ProcessScroll {
+
+    fn focused_row(&self) -> Option<(usize, u64)> {
+        let interactions = self.view.row_interactions.borrow();
+        self.filtered.iter().enumerate().find_map(|(index, process)| {
+            interactions.get(&process.pid).is_some_and(ButtonInteractionState::is_focused)
+                .then_some((index, process.pid))
+        })
+    }
+
+    fn offset_to_reveal(&self, index: usize, row_height: f32, viewport: f32) -> f32 {
+        let top = index as f32 * row_height;
+        let visible_row_height = row_height.min(viewport);
+        self.view.scroll.offset_y().min(top)
+            .max(top + visible_row_height - viewport)
+            .clamp(0.0, (self.filtered.len() as f32 * row_height - viewport).max(0.0))
+    }
+
     fn navigate(&self, bounds: Rect, key: Key, context: &mut EventContext<'_>) -> bool {
         let processes = &self.filtered;
         let row_height = ProcessList::row_height(&context.measure_context());
         let scroll = &self.view.scroll;
-        let current = {
-            let rows = self.view.row_interactions.borrow();
-            let Some(index) = processes.iter().position(|process| {
-                rows.get(&process.pid).is_some_and(ButtonInteractionState::is_focused)
-            }) else { return false; };
-            index
-        };
+        let Some((current, _)) = self.focused_row() else { return false; };
         let last = processes.len() - 1;
         let page = (bounds.size.height / row_height).floor().max(1.0) as usize;
         let target = match key {
@@ -311,10 +327,7 @@ impl ProcessScroll {
             _ => return false,
         };
         let row_top = target as f32 * row_height;
-        let current_offset = scroll.offset_y();
-        let next_offset = current_offset.min(row_top)
-            .max(row_top + row_height - bounds.size.height)
-            .clamp(0.0, (processes.len() as f32 * row_height - bounds.size.height).max(0.0));
+        let next_offset = self.offset_to_reveal(target, row_height, bounds.size.height);
         let pid = processes[target].pid;
         let identity = self.view.row_interactions.borrow_mut().entry(pid).or_default().identity();
         self.view.selected_pid.set(Some(pid));
@@ -334,7 +347,30 @@ impl View for ProcessScroll {
         self.scroll(c.maximum.height).measure(c, context)
     }
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
-        self.scroll(bounds.size.height).paint(bounds, context);
+        let height = bounds.size.height;
+        let row_height = ProcessList::row_height(&MeasureContext {
+            theme: context.theme,
+            typography: context.typography,
+            text_measurer: &mut *context.text_measurer,
+        });
+        let scroll = &self.view.scroll;
+        let focus = self.focused_row();
+        // Keep following the focused process when a refresh reorders it.
+        // A scroll gesture changes the offset before paint and takes priority.
+        if let (Some((index, pid)), Some(previous)) = (focus, self.view.visible_process_focus.get())
+            && pid == previous.pid && index != previous.index && scroll.offset_y() == previous.offset
+        {
+            scroll.set_offset(0.0, self.offset_to_reveal(index, row_height, height));
+        }
+        self.scroll(height).paint(bounds, context);
+
+        let offset = scroll.offset_y();
+        let visible_focus = focus.and_then(|(index, pid)| {
+            let top = index as f32 * row_height;
+            (height > 0.0 && top < offset + height && top + row_height > offset)
+                .then_some(VisibleProcessFocus { pid, index, offset })
+        });
+        self.view.visible_process_focus.set(visible_focus);
     }
     fn handle_event(
         &self,
@@ -640,6 +676,75 @@ mod tests {
                 assert!(view.row_interactions.borrow()[&pid].is_focused());
                 assert_eq!(view.scroll.offset_y() > 0.0, key_code == Key::End);
             }
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_follows_a_process_that_reorders_during_refresh() {
+        for (theme, language) in [
+            (Theme::MATERIAL_LIGHT, Language::Japanese),
+            (Theme::MATERIAL_DARK, Language::English),
+        ] {
+            let view = MonitorView::new(
+                State::new(0),
+                State::new(String::new()),
+                super::super::ui_tests::model_in_language(language),
+            );
+            let mut typography = theme.typography;
+            typography.label.size *= 24.0 / 13.0;
+            typography.label.line_height *= 24.0 / 13.0;
+            let height = DataTable::uniform_row_height(&theme, &typography, 1.0);
+            let bounds = Rect::new(0.0, 20.0, 620.0, height * 3.5);
+            let table = |view: &MonitorView| ProcessScroll {
+                filtered: Rc::new(view.filtered()),
+                view: view.clone(),
+            };
+            let paint = |table: ProcessScroll| {
+                let mut text = TextMeasurer::new();
+                let mut nodes = Vec::new();
+                table.paint(
+                    bounds,
+                    &mut PaintContext::new(&mut DisplayList::new(), &theme, &typography, &mut text)
+                        .with_accessibility_nodes(&mut nodes),
+                );
+                nodes
+            };
+            let mut text = TextMeasurer::new();
+            let mut context = EventContext::new(&theme, &typography, &mut text);
+            let first = Rect::new(0.0, 20.0, bounds.size.width, height);
+            table(&view).handle_event(
+                bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(first) }, &mut context,
+            );
+            let before = paint(table(&view));
+            let original = before.iter()
+                .find(|node| node.role == AccessibilityRole::ListItem && node.focused)
+                .expect("initial process row must have focus");
+            assert!(original.label.as_deref().unwrap().contains("worker-100"));
+            let index = |processes: &[ProcessInfo]| {
+                processes.iter().position(|process| process.pid == 100).unwrap()
+            };
+            view.processes.borrow_mut().iter_mut().find(|item| item.pid == 100).unwrap()
+                .cpu_percent = 0.0;
+            let refreshed = table(&view);
+            assert_eq!(index(&refreshed.filtered), 99);
+            let after = paint(refreshed);
+            let focused = after.iter()
+                .find(|node| node.role == AccessibilityRole::ListItem && node.focused)
+                .expect("refresh lost keyboard focus when the process moved");
+            assert_eq!(focused.identity, original.identity);
+            assert!(focused.label.as_deref().unwrap().contains("worker-100"));
+            assert!(focused.bounds.origin.y >= bounds.origin.y);
+            assert!(focused.bounds.origin.y + focused.bounds.size.height
+                    <= bounds.origin.y + bounds.size.height + 0.01);
+            assert_eq!(view.scroll.offset_y(), height * 100.0 - bounds.size.height);
+
+            // A user scrolling to the top while the process moves must be
+            // able to keep the resulting viewport, even if focus was on it.
+            view.processes.borrow_mut().iter_mut().find(|item| item.pid == 100).unwrap()
+                .cpu_percent = 33.5;
+            view.scroll.set_offset(0.0, 0.0);
+            paint(table(&view));
+            assert_eq!(view.scroll.offset_y(), 0.0);
         }
     }
 

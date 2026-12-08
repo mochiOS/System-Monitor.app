@@ -102,6 +102,7 @@ struct MonitorModel {
     last_refresh: Cell<Option<Instant>>,
     selected_pid: Cell<Option<u64>>,
     scroll: ScrollState,
+    visible_process_focus: Cell<Option<ui::VisibleProcessFocus>>,
     row_interactions: RefCell<HashMap<u64, ButtonInteractionState>>,
     filter_key: RefCell<(usize, String)>,
 }
@@ -117,6 +118,7 @@ impl MonitorModel {
             last_refresh: Cell::new(None),
             selected_pid: Cell::new(None),
             scroll: ScrollState::new(),
+            visible_process_focus: Cell::new(None),
             row_interactions: RefCell::new(HashMap::new()),
             filter_key: RefCell::new((0, String::new())),
         }
@@ -182,6 +184,7 @@ impl MonitorView {
         if *self.filter_key.borrow() != key {
             *self.filter_key.borrow_mut() = key;
             self.scroll.reset();
+            self.visible_process_focus.set(None);
         }
         let mut processes = self
             .processes
