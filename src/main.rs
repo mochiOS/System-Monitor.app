@@ -50,7 +50,7 @@ impl App for SystemMonitorApp {
 
     fn window(&self) -> WindowOptions {
         WindowOptions::new(self.model.text("System Monitor", "システムモニター"))
-            .size(1120.0, 669.0)
+            .size_profile(appcore::viewkit::app::WindowProfile::WideTable)
             .resizable(true)
     }
 
