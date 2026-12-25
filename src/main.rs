@@ -1,3 +1,4 @@
+use appcore::viewkit::theme::component_metrics::table as ui_size;
 mod processes;
 mod ui;
 
@@ -393,7 +394,7 @@ impl MonitorView {
 
 impl View for MonitorView {
     fn measure(&self, constraints: Constraints, _: &mut MeasureContext<'_>) -> Size {
-        constraints.constrain(Size::new(1080.0, 606.0))
+        constraints.constrain(Size::new(ui_size::PREFERRED_WIDTH, ui_size::PREFERRED_HEIGHT))
     }
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
         self.refresh(bounds, context);
