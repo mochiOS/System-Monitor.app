@@ -10,6 +10,7 @@ publish = false
 appcore = { package = "mochios-appcore", git = "https://github.com/mochiOS/devkit" }
 
 [target.'cfg(target_os = "mochios")'.dependencies]
+mochios-posix-client = { git = "https://github.com/mochiOS/syscalls", default-features = false, features = ["syscall-endpoint"] }
 mochi-user-syscall = { git = "https://github.com/mochiOS/syscalls", package = "mochi-user-syscall" }
 
 [[bin]]

@@ -429,6 +429,9 @@ impl ProcessList {
         };
         let status = process.state.label(self.view.language);
         let pid = process.pid;
+        let branch = process.has_children;
+        let marker = if !branch { "" } else if self.view.expanded.borrow().contains(&pid) { "▾ " } else { "▸ " };
+        let name = format!("{}{marker}{name}", "  ".repeat(process.depth.min(6)));
         let values = [
             name,
             primary,
@@ -478,7 +481,13 @@ impl ProcessList {
             .content(content)
             .adjacent_rows(index > 0, index + 1 < self.filtered.len())
             .selected(self.view.selected_pid.get() == Some(pid))
-            .on_select(move || model.selected_pid.set(Some(pid)))
+            .on_select(move || {
+                model.selected_pid.set(Some(pid));
+                if branch {
+                    let mut expanded = model.expanded.borrow_mut();
+                    if !expanded.remove(&pid) { expanded.insert(pid); }
+                }
+            })
     }
     fn frame(bounds: Rect, index: usize, height: f32) -> Rect {
         Rect::new(
@@ -1040,7 +1049,7 @@ mod tests {
                         })
                         .expect("expected visible UI text")
                 };
-                let value = text_bounds("5050.0%");
+                let value = text_bounds("100.0%");
                 let header = text_bounds("Process Name");
                 assert!(value.size.width > 0.0 && value.size.height > 0.0);
                 assert!(

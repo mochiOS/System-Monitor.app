@@ -3,7 +3,7 @@ mod processes;
 mod ui;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::ops::Deref;
@@ -19,7 +19,6 @@ use appcore::viewkit::view::{Constraints, MeasureContext, PaintContext};
 use processes::{ProcessInfo, ProcessState};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-const KERNEL_TICKS_PER_SECOND: f32 = 500.0;
 const FALLBACK_APPLICATION_ICON: &str = "/system/applications/Binder.app/appicon.svg";
 
 struct SystemMonitorApp {
@@ -102,6 +101,7 @@ struct MonitorModel {
     error: RefCell<Option<String>>,
     last_refresh: Cell<Option<Instant>>,
     selected_pid: Cell<Option<u64>>,
+    expanded: RefCell<HashSet<u64>>,
     scroll: ScrollState,
     visible_process_focus: Cell<Option<ui::VisibleProcessFocus>>,
     row_interactions: RefCell<HashMap<u64, ButtonInteractionState>>,
@@ -118,6 +118,7 @@ impl MonitorModel {
             error: RefCell::new(None),
             last_refresh: Cell::new(None),
             selected_pid: Cell::new(None),
+            expanded: RefCell::new(HashSet::new()),
             scroll: ScrollState::new(),
             visible_process_focus: Cell::new(None),
             row_interactions: RefCell::new(HashMap::new()),
@@ -157,18 +158,20 @@ impl MonitorView {
                         .map(|last| now.saturating_duration_since(last).as_secs_f32())
                         .unwrap_or(0.0);
                     if elapsed > 0.0 {
+                        let capacity = processes::capacity();
                         let previous = self.processes.borrow();
                         for process in &mut snapshot {
                             if let Some(old) = previous.iter().find(|old| old.pid == process.pid) {
                                 let ticks = process.cpu_ticks.saturating_sub(old.cpu_ticks);
                                 process.cpu_percent =
-                                    ticks as f32 * 100.0 / (KERNEL_TICKS_PER_SECOND * elapsed);
+                                    processes::cpu_percent(ticks, elapsed, capacity);
                             }
                         }
                     }
                     self.row_interactions
                         .borrow_mut()
                         .retain(|pid, _| snapshot.iter().any(|p| p.pid == *pid));
+                    self.expanded.borrow_mut().retain(|id| snapshot.iter().any(|p| p.pid == *id));
                     *self.processes.borrow_mut() = snapshot;
                     *self.error.borrow_mut() = None;
                 }
@@ -227,7 +230,7 @@ impl MonitorView {
                 .then_with(|| left_name.to_lowercase().cmp(&right_name.to_lowercase()))
                 .then(left.pid.cmp(&right.pid))
         });
-        processes
+        if query.is_empty() { tree(processes, &self.expanded.borrow()) } else { processes }
     }
 
     fn uptime(&self) -> String {
@@ -262,7 +265,7 @@ impl MonitorView {
         let total_cpu = processes
             .iter()
             .map(|process| process.cpu_percent)
-            .sum::<f32>();
+            .sum::<f32>().clamp(0., 100.);
         let total_memory = processes.iter().fold(0u64, |total, process| {
             total.saturating_add(process.memory_bytes)
         });
@@ -582,15 +585,36 @@ fn energy_impact(cpu_percent: f32, language: Language) -> &'static str {
 }
 
 fn fallback_process_name(name: &str) -> String {
-    if name.ends_with(".app") || name.ends_with(".service") || name.ends_with(".driver") {
-        return name.to_owned();
-    }
-    if (name.starts_with("org.") || name.starts_with("com.") || name.starts_with("net."))
-        && let Some(component) = name.rsplit('.').next()
-    {
-        return format!("{component}.app");
-    }
     name.to_owned()
+}
+
+fn tree(rows: Vec<ProcessInfo>, expanded: &HashSet<u64>) -> Vec<ProcessInfo> {
+    let ids: HashSet<_> = rows.iter().map(|p| p.pid).collect();
+    let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut stack = Vec::new();
+    for (i, p) in rows.iter().enumerate().rev() {
+        if let Some(parent) = p.parent.filter(|id| *id != p.pid && ids.contains(id)) {
+            children.entry(parent).or_default().push(i);
+        } else {
+            stack.push((i, 0, true));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    // Traverse collapsed branches too, so only malformed cycles remain unseen.
+    while let Some((i, depth, visible)) = stack.pop() {
+        let row = &rows[i];
+        if !seen.insert(row.pid) { continue; }
+        if let Some(list) = children.get(&row.pid) {
+            let show = visible && expanded.contains(&row.pid);
+            stack.extend(list.iter().map(|&index| (index, depth + 1, show)));
+        }
+        if visible {
+            result.push(ProcessInfo { depth, has_children: children.contains_key(&row.pid), ..row.clone() });
+        }
+    }
+    result.extend(rows.into_iter().filter(|r| !seen.contains(&r.pid)));
+    result
 }
 
 #[cfg(test)]
@@ -606,11 +630,25 @@ mod ui_tests {
         model_in_language(Language::English)
     }
 
+    #[test]
+    fn parent_rows_expand_and_orphans_stay_visible() {
+        let model = model_in_language(Language::English);
+        let mut rows = model.processes.borrow()[..3].to_vec();
+        rows[1].parent = Some(1);
+        rows[2].parent = Some(99);
+        let flat = tree(rows.clone(), &HashSet::new());
+        assert_eq!(flat.len(), 2);
+        assert!(flat[0].has_children);
+        assert_eq!(tree(rows, &HashSet::from([1]))[1].depth, 1);
+        assert_eq!(fallback_process_name("org.mochios.network"), "org.mochios.network");
+    }
+
     pub(super) fn model_in_language(language: Language) -> Rc<MonitorModel> {
         let model = Rc::new(MonitorModel::new(language));
         *model.processes.borrow_mut() = (1..=100)
             .map(|pid| ProcessInfo {
                 pid,
+                parent: None, depth: 0, has_children: false,
                 name: format!("worker-{pid}"),
                 state: ProcessState::Sleeping,
                 cpu_ticks: pid,

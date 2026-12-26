@@ -1,6 +1,106 @@
 use appcore::localization::Language;
 use std::io;
 
+// Keep session-scoped POSIX queries off the paint thread. Only one batch
+// can be in flight. Missing, stale or inaccessible entries stay at the top level.
+#[cfg(target_os = "mochios")]
+fn resolve_parents(rows: &mut [ProcessInfo]) {
+    use mochios_posix_client::{Client, SyscallEndpointTransport};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, mpsc};
+    type Batch = Vec<(u64, String)>;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<Batch>>> = OnceLock::new();
+    static CACHE: Mutex<Option<HashMap<u64, (String, u64)>>> = Mutex::new(None);
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Batch>(0);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(endpoint) = SyscallEndpointTransport::from_launch_context() else {
+                    return;
+                };
+                let client = Client::new(endpoint);
+                for batch in rx {
+                    let parents = batch
+                        .into_iter()
+                        .filter_map(|(pid, name)| {
+                            let info = client.process_info(pid.try_into().ok()?).ok()?;
+                            (info.process_id == pid && info.parent_id != 0)
+                                .then_some((pid, (name, info.parent_id)))
+                        })
+                        .collect();
+                    if let Ok(mut cache) = CACHE.lock() {
+                        *cache = Some(parents);
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(rows.iter().map(|r| (r.pid, r.name.clone())).collect());
+    }
+    if let Ok(cache) = CACHE.try_lock() {
+        if let Some(cache) = cache.as_ref() {
+            for row in rows {
+                row.parent = cache
+                    .get(&row.pid)
+                    .filter(|(name, _)| name == &row.name)
+                    .map(|(_, pid)| *pid);
+            }
+        }
+    }
+}
+
+pub fn cpu_percent(ticks: u64, elapsed: f32, capacity: f32) -> f32 {
+    if elapsed <= 0. || capacity <= 0. {
+        return 0.;
+    }
+    (ticks as f32 * 100.0 / (capacity * elapsed)).clamp(0., 100.)
+}
+
+#[test]
+fn cpu_share_uses_whole_machine_capacity() {
+    let capacity = 4.0 * 500.0;
+    assert_eq!(cpu_percent(500, 1., capacity), 25.);
+    assert_eq!(cpu_percent(2000, 1., capacity), 100.);
+    assert_eq!(cpu_percent(2001, 1., capacity), 100.);
+    assert_eq!(cpu_percent(500, 0., capacity), 0.);
+}
+
+pub fn capacity() -> f32 {
+    #[cfg(target_os = "mochios")]
+    {
+        use mochi_user_syscall as syscall;
+        let mut info = syscall::ProcessorInfo::default();
+        let ok = syscall::call2(
+            syscall::SyscallNumber::ProcessorDescribe,
+            (&mut info as *mut syscall::ProcessorInfo) as u64,
+            std::mem::size_of_val(&info) as u64,
+        )
+        .is_ok();
+        let cores = if ok && info.reserved == [0; 2] {
+            info.online.max(1)
+        } else {
+            1
+        };
+        500.0 * cores as f32
+    }
+    #[cfg(not(target_os = "mochios"))]
+    {
+        static HZ: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let hz = HZ.get_or_init(|| {
+            std::process::Command::new("getconf")
+                .arg("CLK_TCK")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse().ok())
+                .filter(|&v| v > 0.)
+                .unwrap_or(100.)
+        });
+        *hz * std::thread::available_parallelism().map_or(1, usize::from) as f32
+    }
+}
+
 pub const RECORD_SIZE: usize = 104;
 #[cfg(target_os = "mochios")]
 const MAX_RECORDS: usize = 512;
@@ -27,6 +127,9 @@ impl ProcessState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessInfo {
     pub pid: u64,
+    pub parent: Option<u64>,
+    pub depth: usize,
+    pub has_children: bool,
     pub name: String,
     pub state: ProcessState,
     pub cpu_ticks: u64,
@@ -55,6 +158,9 @@ pub fn decode_records(bytes: &[u8], count: usize) -> Vec<ProcessInfo> {
             let name = String::from_utf8_lossy(&record[48..48 + name_end]).into_owned();
             Some(ProcessInfo {
                 pid,
+                parent: None,
+                depth: 0,
+                has_children: false,
                 name: if name.is_empty() {
                     format!("Process {pid}")
                 } else {
@@ -103,7 +209,9 @@ pub fn snapshot() -> io::Result<Vec<ProcessInfo>> {
         records.len() as u64,
     )
     .map_err(inspection_error)?;
-    Ok(decode_records(&records, (count as usize).min(MAX_RECORDS)))
+    let mut rows = decode_records(&records, (count as usize).min(MAX_RECORDS));
+    resolve_parents(&mut rows);
+    Ok(rows)
 }
 
 #[cfg(not(target_os = "mochios"))]
@@ -131,11 +239,30 @@ pub fn snapshot() -> io::Result<Vec<ProcessInfo>> {
             Some(_) => ProcessState::Sleeping,
             None => ProcessState::Unknown(0),
         };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, fields)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let mut times = fields.split_whitespace().skip(11);
+        let (Some(user), Some(system)) = (times.next(), times.next()) else {
+            continue;
+        };
+        let (Ok(user), Ok(system)) = (user.parse::<u64>(), system.parse::<u64>()) else {
+            continue;
+        };
+        let ticks = user.saturating_add(system);
         processes.push(ProcessInfo {
             pid,
             name,
             state,
-            cpu_ticks: 0,
+            parent: field("PPid:")
+                .and_then(|s| s.parse().ok())
+                .filter(|&id| id != 0),
+            depth: 0,
+            has_children: false,
+            cpu_ticks: ticks,
             cpu_percent: 0.0,
             memory_bytes: field("VmSize:")
                 .and_then(|value| value.split_whitespace().next())
@@ -200,6 +327,9 @@ mod tests {
             decode_records(&record, 1),
             vec![ProcessInfo {
                 pid: 42,
+                parent: None,
+                depth: 0,
+                has_children: false,
                 name: "editor".to_owned(),
                 state: ProcessState::Sleeping,
                 cpu_ticks: 250,
